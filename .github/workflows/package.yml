@@ -73,6 +73,19 @@ jobs:
           path: device
           submodules: recursive
 
+      - name: patch ShengUfs RootLayout.h for unixnu dualboot partition
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("device/drivers/ShengUfs/RootLayout.h")
+          raw = p.read_bytes()
+          old = b'static const char wanted[] = "userdata";'
+          new = b'static const char wanted[] = "unixnu";'
+          assert raw.count(old) == 1, "Unexpected ShengUfs RootLayout.h selector"
+          p.write_bytes(raw.replace(old, new, 1))
+          print("[OK] Patched ShengUfs/RootLayout.h -> unixnu")
+          PY
+
       - name: resolve refs and build paths
         id: refs
         env:
@@ -208,6 +221,39 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - name: patch ArmCpu (#18/#19) and run host tests
+        run: |
+          set -euo pipefail
+          git -C UniXNU/drivers/ArmCpu apply --check "$(pwd)/device/patches/armcpu/armcpu_pr_18.patch"
+          git -C UniXNU/drivers/ArmCpu apply "$(pwd)/device/patches/armcpu/armcpu_pr_18.patch"
+          git -C UniXNU/drivers/ArmCpu apply --check "$(pwd)/device/patches/armcpu/armcpu_pr_19.patch"
+          git -C UniXNU/drivers/ArmCpu apply "$(pwd)/device/patches/armcpu/armcpu_pr_19.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("UniXNU/drivers/ArmCpu/ArmCpu.cpp")
+          raw = p.read_text(encoding="utf-8")
+          if "armcpu_core_midr" not in raw:
+              anchor = "volatile int32_t armcpu_psci_osi[3];"
+              assert anchor in raw
+              raw = raw.replace(anchor, "volatile uint32_t armcpu_core_midr[16];\n" + anchor, 1)
+              p.write_text(raw, encoding="utf-8")
+              print("[OK] Added armcpu_core_midr[16] definition to ArmCpu.cpp")
+          PY
+          echo "[OK] Applied ArmCpu #18/#19 patches"
+          rm -rf /tmp/sm8550-test && mkdir -p /tmp/sm8550-test
+          git -C /tmp/sm8550-test init -q
+          git -C /tmp/sm8550-test fetch --depth 1 https://github.com/UniXNU/UniXNU-sm8550-common.git e595ea04228e89752c1081a75bdcdbc513c473d9
+          git -C /tmp/sm8550-test checkout -q FETCH_HEAD
+          python3 device/scripts/check-sheng-dpu9-frontend-host.py --gop UniXNU/drivers/GopFramebuffer --kit /tmp/sm8550-test/kits/Sm8550Platform
+          rm -rf /tmp/sm8550-test
+          python3 device/scripts/check-qcom-pmgr-host.py
+          python3 device/scripts/check-sheng-sleep-host.py
+          python3 device/scripts/check-sheng-dp-host.py
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+            -I UniXNU/drivers/ArmCpu UniXNU/drivers/ArmCpu/tests/armcpu_sleep_host.c -o /tmp/armcpu_sleep_host
+          /tmp/armcpu_sleep_host
+          echo "[OK] All host ASan/UBSan tests passed"
+
       - name: tools
         run: |
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
@@ -322,6 +368,12 @@ jobs:
               path.write_bytes(data)
           if not path.is_file() and os.environ['INIT_DATA'] != 'true':
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
+          if path.is_file():
+              got_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+              print(f'[INFO] Restored data.dbr SHA-256: {got_sha}')
+              expected_sha = '53c6cdaee2d16d0be6058936b461056d81fbf6591596659d20d77ceeca78e434'
+              if got_sha != expected_sha:
+                  raise SystemExit(f'STOP: restored seed {got_sha} != live unixnu seed {expected_sha}')
           PY
 
       - name: package
