@@ -48,4 +48,37 @@ static inline void sheng_wifi_scan_result_stamp(struct sheng_wifi_scan_result *r
     r->elements_length = (uint16_t)(length < room ? length : room);
     memcpy(r->elements, elements, r->elements_length);
 }
+
+// Same as sheng_wifi_scan_result_stamp, but strips Apple's Personal Hotspot Vendor IE
+// (0xdd, OUI 00:17:f2, type 0x06 = IOS_IE) so macOS Settings does not hide saved iPhone
+// hotspots behind DeferredPHS / Continuity Instant Hotspot.
+static inline void sheng_wifi_scan_result_stamp_no_phs(struct sheng_wifi_scan_result *r, const uint8_t *elements, size_t length,
+                                                       uint32_t age_ms, uint64_t now_ns, uint32_t request_bytes)
+{
+    const uint16_t room = sheng_wifi_scan_elements_room(request_bytes);
+    r->age_ms = age_ms;
+    r->timestamp = sheng_wifi_scan_timestamp(now_ns, age_ms);
+    size_t pos = 0, out = 0;
+    while (pos + 2u <= length) {
+        const uint8_t eid = elements[pos];
+        const uint8_t elen = elements[pos + 1u];
+        const size_t total = 2u + (size_t)elen;
+        if (pos + total > length) break;
+        const int is_apple_phs = (eid == 0xddu && elen >= 4u &&
+                                  elements[pos + 2u] == 0x00u && elements[pos + 3u] == 0x17u &&
+                                  elements[pos + 4u] == 0xf2u && elements[pos + 5u] == 0x06u);
+        if (!is_apple_phs && out + total <= room) {
+            memcpy(r->elements + out, elements + pos, total);
+            out += total;
+        }
+        pos += total;
+    }
+    if (pos < length && out < room) {
+        const size_t rem = length - pos;
+        const size_t take = rem < (size_t)(room - out) ? rem : (size_t)(room - out);
+        memcpy(r->elements + out, elements + pos, take);
+        out += take;
+    }
+    r->elements_length = (uint16_t)out;
+}
 #endif

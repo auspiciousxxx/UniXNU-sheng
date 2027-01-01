@@ -65,11 +65,32 @@ static void a_shorter_request_gets_the_elements_it_has_room_for(void)
     CHECK(r.elements_length == 300);
 }
 
+static void apple_hotspot_vendor_ie_is_stripped(void)
+{
+    static struct sheng_wifi_scan_result r;
+    static const uint8_t elements[] = {
+        0x00, 0x06, 'i', 'P', 'h', 'o', 'n', 'e',                                  // SSID IE (kept)
+        0xdd, 0x0a, 0x00, 0x17, 0xf2, 0x06, 0x01, 0x01, 0x03, 0x03, 0x00, 0x00,    // Apple Personal Hotspot IOS_IE (stripped)
+        0xdd, 0x05, 0x00, 0x17, 0xf2, 0x01, 0x02,                                  // Apple non-hotspot IE type 0x01 (kept)
+        0x30, 0x04, 0x01, 0x00, 0x00, 0x0f,                                        // RSN IE (kept)
+    };
+    static const uint8_t expected[] = {
+        0x00, 0x06, 'i', 'P', 'h', 'o', 'n', 'e',
+        0xdd, 0x05, 0x00, 0x17, 0xf2, 0x01, 0x02,
+        0x30, 0x04, 0x01, 0x00, 0x00, 0x0f,
+    };
+    sheng_wifi_scan_result_stamp_no_phs(&r, elements, sizeof elements, 500, 10000000000ull, 0x8e8);
+    CHECK(r.age_ms == 500);
+    CHECK(r.elements_length == sizeof expected);
+    CHECK(!memcmp(r.elements, expected, sizeof expected));
+}
+
 int main(void)
 {
     the_record_is_the_one_io80211_reads();
     the_time_heard_is_where_corewifi_takes_it();
     a_shorter_request_gets_the_elements_it_has_room_for();
+    apple_hotspot_vendor_ie_is_stripped();
     printf("wifi scan result: %u checks\n", checks);
     return 0;
 }
