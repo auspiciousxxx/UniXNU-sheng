@@ -73,7 +73,7 @@ jobs:
           path: device
           submodules: recursive
 
-      - name: patch ShengUfs RootLayout.h for unixnu dualboot partition
+      - name: patch ShengUfs RootLayout.h for unixnu dualboot partition and Ath12kWifi hotspot scan
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -84,6 +84,126 @@ jobs:
           assert raw.count(old) == 1, "Unexpected ShengUfs RootLayout.h selector"
           p.write_bytes(raw.replace(old, new, 1))
           print("[OK] Patched ShengUfs/RootLayout.h -> unixnu")
+
+          # 1) Tune Ath12kWifi scan dwell so 100 ms iPhone Personal Hotspot beacons
+          #    on passive/NO_IR 5 GHz channels and active 2.4 GHz channels are caught reliably.
+          fp = Path("device/drivers/Ath12kWifi/tools/patches/ath12k-fast-scan-no-11d.patch")
+          ft = fp.read_text(encoding="utf-8")
+          old_dwell = (
+              "+	arg->dwell_time_active = 30;\n"
+              " 	arg->dwell_time_active_2g = 0;\n"
+              "-	arg->dwell_time_passive = 150;\n"
+              "+	arg->dwell_time_passive = 105;\n"
+              " 	arg->dwell_time_active_6g = 70;\n"
+              " 	arg->dwell_time_passive_6g = 70;\n"
+              "-	arg->min_rest_time = 50;\n"
+              "-	arg->max_rest_time = 500;\n"
+              "+	arg->min_rest_time = 25;\n"
+              "+	arg->max_rest_time = 100;\n"
+              "+	arg->adaptive_dwell_time_mode = WMI_SCAN_DWELL_MODE_CONSERVATIVE;\n"
+              " 	arg->repeat_probe_time = 0;\n"
+          )
+          new_dwell = (
+              "+	arg->dwell_time_active = 50;\n"
+              " 	arg->dwell_time_active_2g = 0;\n"
+              "-	arg->dwell_time_passive = 150;\n"
+              "+	arg->dwell_time_passive = 135;\n"
+              " 	arg->dwell_time_active_6g = 70;\n"
+              " 	arg->dwell_time_passive_6g = 70;\n"
+              "-	arg->min_rest_time = 50;\n"
+              "-	arg->max_rest_time = 500;\n"
+              "+	arg->min_rest_time = 25;\n"
+              "+	arg->max_rest_time = 100;\n"
+              "+	arg->adaptive_dwell_time_mode = WMI_SCAN_DWELL_MODE_CONSERVATIVE;\n"
+              "-	arg->repeat_probe_time = 0;\n"
+              "+	arg->repeat_probe_time = 25;\n"
+          )
+          assert ft.count(old_dwell) == 1, "Unexpected ath12k-fast-scan-no-11d.patch dwell hunk"
+          ft = ft.replace(old_dwell, new_dwell, 1)
+          fp.write_text(ft, encoding="utf-8")
+          print("[OK] Patched ath12k-fast-scan-no-11d.patch dwell (active=50ms, passive=135ms, repeat_probe=25ms)")
+
+          # 2) Order non-DFS channels (2.4 GHz + 5 GHz UNII-1 36-48 + UNII-3 149-165)
+          #    before slow DFS radar channels (52-144) in Ath12kWifi cfg80211 scan().
+          cp = Path("device/drivers/Ath12kWifi/src/nw_cfg80211_control.c")
+          ct = cp.read_text(encoding="utf-8")
+          old_scan = (
+              "  for (unsigned i = 0; i < channels && freq_bytes; i++) {\n"
+              "    struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, get_unaligned_le32(freqs + i * 4));\n"
+              "    if (!channel) { kfree(request); return -EINVAL; }\n"
+              "    if (!(channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))\n"
+              "      request->req.channels[request->req.n_channels++] = channel;\n"
+              "  }\n"
+              "  for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {\n"
+              "    struct ieee80211_supported_band *supported = wiphy->bands[band];\n"
+              "    if (!supported) continue;\n"
+              "    request->req.rates[band] = (1U << supported->n_bitrates) - 1;\n"
+              "    if (freq_bytes || band == NL80211_BAND_6GHZ) continue;\n"
+              "    for (unsigned i = 0; i < supported->n_channels; i++)\n"
+              "      if (!(supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))\n"
+              "        request->req.channels[request->req.n_channels++] = &supported->channels[i];\n"
+              "  }\n"
+          )
+          new_scan = (
+              "  for (unsigned pass = 0; pass < 2 && freq_bytes; pass++) {\n"
+              "    for (unsigned i = 0; i < channels; i++) {\n"
+              "      struct ieee80211_channel *channel = ieee80211_get_channel(wiphy, get_unaligned_le32(freqs + i * 4));\n"
+              "      if (!channel) { kfree(request); return -EINVAL; }\n"
+              "      if (channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)) continue;\n"
+              "      bool is_dfs = (channel->flags & IEEE80211_CHAN_RADAR) != 0;\n"
+              "      if ((pass == 0 && !is_dfs) || (pass == 1 && is_dfs))\n"
+              "        request->req.channels[request->req.n_channels++] = channel;\n"
+              "    }\n"
+              "  }\n"
+              "  for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {\n"
+              "    struct ieee80211_supported_band *supported = wiphy->bands[band];\n"
+              "    if (!supported) continue;\n"
+              "    request->req.rates[band] = (1U << supported->n_bitrates) - 1;\n"
+              "  }\n"
+              "  if (!freq_bytes) {\n"
+              "    for (unsigned pass = 0; pass < 2; pass++) {\n"
+              "      for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {\n"
+              "        struct ieee80211_supported_band *supported = wiphy->bands[band];\n"
+              "        if (!supported || band == NL80211_BAND_6GHZ) continue;\n"
+              "        for (unsigned i = 0; i < supported->n_channels; i++) {\n"
+              "          struct ieee80211_channel *ch = &supported->channels[i];\n"
+              "          if (ch->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)) continue;\n"
+              "          bool is_dfs = (ch->flags & IEEE80211_CHAN_RADAR) != 0;\n"
+              "          if ((pass == 0 && !is_dfs) || (pass == 1 && is_dfs))\n"
+              "            request->req.channels[request->req.n_channels++] = ch;\n"
+              "        }\n"
+              "      }\n"
+              "    }\n"
+              "  }\n"
+          )
+          assert ct.count(old_scan) == 1, "Unexpected nw_cfg80211_control.c scan() block"
+          cp.write_text(ct.replace(old_scan, new_scan, 1), encoding="utf-8")
+          print("[OK] Patched nw_cfg80211_control.c non-DFS-first channel ordering")
+
+          # 3) Allow BSSID fallback in nw_wifi_connect() and align driver_sheng scan timeout to 20 s (#32).
+          mp = Path("device/drivers/Ath12kWifi/src/nw_mainline.c")
+          mt = mp.read_text(encoding="utf-8")
+          old_match = (
+              "    if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||\n"
+              "        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;\n"
+          )
+          new_match = (
+              "    bool ssid_ok = (bss->ssid_len == length && !memcmp(bss->ssid, ssid, length));\n"
+              "    bool bssid_hidden_ok = (address && bss->ssid_len == 0 && ether_addr_equal(address, bss->bssid));\n"
+              "    if ((!ssid_ok && !bssid_hidden_ok) ||\n"
+              "        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;\n"
+          )
+          assert mt.count(old_match) == 1, "Unexpected nw_mainline.c nw_wifi_connect match"
+          mp.write_text(mt.replace(old_match, new_match, 1), encoding="utf-8")
+          print("[OK] Patched nw_mainline.c BSSID fallback")
+
+          dp = Path("device/drivers/Ath12kWifi/userspace/driver_sheng.c")
+          dt = dp.read_text(encoding="utf-8")
+          old_to = "eloop_register_timeout(15, 0, sheng_scan_timeout, driver, NULL);"
+          new_to = "eloop_register_timeout(20, 0, sheng_scan_timeout, driver, NULL);"
+          assert dt.count(old_to) == 1, "Unexpected driver_sheng.c scan timeout"
+          dp.write_text(dt.replace(old_to, new_to, 1), encoding="utf-8")
+          print("[OK] Patched driver_sheng.c scan timeout -> 20s")
           PY
 
       - name: resolve refs and build paths
@@ -249,6 +369,9 @@ jobs:
           python3 device/scripts/check-qcom-pmgr-host.py
           python3 device/scripts/check-sheng-sleep-host.py
           python3 device/scripts/check-sheng-dp-host.py
+          python3 device/scripts/check-wifi-scan-host.py
+          python3 device/scripts/check-wifi-scan-policy-host.py
+          python3 device/scripts/check-wifi-scan-result-host.py
           cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
             -I UniXNU/drivers/ArmCpu UniXNU/drivers/ArmCpu/tests/armcpu_sleep_host.c -o /tmp/armcpu_sleep_host
           /tmp/armcpu_sleep_host
